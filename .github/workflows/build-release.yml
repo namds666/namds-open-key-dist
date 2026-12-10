@@ -39,7 +39,7 @@ jobs:
         run: |
           [ "${{ secrets['SRC_READ_PAT'] != '' }}" = true ] || { echo "::error::set SRC_READ_PAT (read access to namds666/namds-open-key-src)"; exit 1; }
           [ "${{ secrets['MAC_SIGN_P12'] != '' && secrets['MAC_SIGN_P12_PASSWORD'] != '' }}" = true ] \
-            || { echo "::error::set MAC_SIGN_P12 and MAC_SIGN_P12_PASSWORD; an ad-hoc build resets the Accessibility grant on every update"; exit 1; }
+            || { echo "::error::set MAC_SIGN_P12 and MAC_SIGN_P12_PASSWORD; an ad-hoc build cannot pass the in-app updater signature check"; exit 1; }
 
   build:
     needs: prepare
@@ -54,8 +54,8 @@ jobs:
       - name: Checkout private source
         uses: actions/checkout@v7
         with: { repository: namds666/namds-open-key-src, ref: "${{ needs.prepare.outputs.sha }}", token: "${{ secrets.SRC_READ_PAT }}", persist-credentials: false }
-      # The fixed self-signed certificate keeps the designated requirement "identifier and certificate leaf",
-      # so macOS keeps OpenKey's Accessibility grant across updates. Untrusted is fine for codesign.
+      # The fixed self-signed certificate is the leaf OpenKeyUpdater pins (OpenKeyUpdaterPinnedLeafHash),
+      # so the in-app updater accepts the .zip. Untrusted is fine for codesign.
       - name: Import the macOS signing certificate
         env:
           MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}
@@ -83,15 +83,22 @@ jobs:
           codesign --force --deep --sign "$MAC_SIGN_IDENTITY" "$APP"
           codesign -d -r- "$APP" 2>&1 | grep -q "certificate leaf = H\"$MAC_SIGN_LEAF\"" \
             || { echo "::error::OpenKey.app is not signed with the fixed certificate"; codesign -d -r- "$APP"; exit 1; }
-          [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$VERSION" ] \
-            || { echo "::error::the app version is not $VERSION"; exit 1; }
+          codesign --verify --deep --strict "$APP" || { echo "::error::codesign verification failed"; exit 1; }
+          PL="$APP/Contents/Info.plist"
+          pb() { /usr/libexec/PlistBuddy -c "Print :$1" "$PL" 2>/dev/null; }
+          [ "$(pb CFBundleShortVersionString)" = "$VERSION" ] || { echo "::error::the app version is not $VERSION"; exit 1; }
+          [ "$(pb CFBundleIdentifier)" = "com.tuyenmai.inputmethod.OpenKey" ] || { echo "::error::CFBundleIdentifier is not com.tuyenmai.inputmethod.OpenKey"; exit 1; }
+          [ "$(pb InputMethodConnectionName)" = "com.tuyenmai.inputmethod.OpenKey_Connection" ] || { echo "::error::InputMethodConnectionName is wrong or missing"; exit 1; }
+          [ "$(pb InputMethodServerControllerClass)" = "OpenKeyIMKController" ] || { echo "::error::InputMethodServerControllerClass is wrong or missing"; exit 1; }
       - name: Package the .dmg and .zip
         run: |
           mkdir -p out dmg; P="OpenKey-$VERSION"
           ditto "$RUNNER_TEMP/out/OpenKey.app" dmg/OpenKey.app
-          ln -s /Applications dmg/Applications
           hdiutil create -volname "OpenKey $VERSION" -srcfolder dmg -ov -format UDZO "out/$P.dmg"
           ditto -c -k --keepParent "$RUNNER_TEMP/out/OpenKey.app" "out/$P.zip"
+          # OpenKeyUpdater extracts the zip and requires OpenKey.app at its root.
+          zipinfo -1 "out/$P.zip" | grep -qx 'OpenKey.app/Contents/Info.plist' || { echo "::error::OpenKey.app is not at the zip root"; exit 1; }
+          ! zipinfo -1 "out/$P.zip" | grep -qv '^OpenKey\.app/' || { echo "::error::the zip holds entries outside OpenKey.app"; exit 1; }
           ls -l out
       - uses: actions/upload-artifact@v7
         with: { name: mac, path: out/*, if-no-files-found: error, retention-days: 1 }
@@ -137,9 +144,13 @@ jobs:
             echo "$CHANGES"
             echo
             echo "## Install (macOS, Apple Silicon và Intel)"
-            echo "1. Tải file **.dmg** bên dưới, mở ra và kéo **OpenKey** vào **Applications**."
-            echo "2. **Lần mở đầu:** macOS chặn app (chữ ký tự cấp). macOS 15 trở lên: mở thử một lần, rồi vào **System Settings → Privacy & Security → Open Anyway**. macOS 14 trở xuống: chuột phải vào app → **Open → Open**."
-            echo "3. Cấp quyền **Accessibility** cho OpenKey khi được hỏi. Các bản cập nhật sau giữ nguyên quyền này."
+            echo "1. Tải file **.dmg** bên dưới, mở ra và mở **OpenKey.app** ngay trong ổ đĩa đó (không cần kéo đi đâu)."
+            echo "2. **Lần mở đầu:** macOS chặn app (chữ ký tự cấp). macOS 15 trở lên: mở thử một lần, rồi vào **System Settings → Privacy & Security → Open Anyway** và nhập mật khẩu một lần. macOS 14 trở xuống: chuột phải vào app → **Open → Open**."
+            echo "3. OpenKey tự cài vào \`~/Library/Input Methods/OpenKey.app\` và tự bật trong **System Settings → Keyboard → Input Sources**. Nếu chưa thấy, thêm **OpenKey** ở đó."
+            echo
+            echo "- Không cần quyền **Accessibility**."
+            echo "- Gõ được cả khi Secure Input đang bật (ví dụ Chrome Remote Desktop)."
+            echo "- Tự cập nhật ngay trong app, không hỏi mật khẩu lại."
             echo
             echo "<!-- source: $SHA -->"
           } > "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
