@@ -1,0 +1,161 @@
+name: Release — Build & Release
+# Builds OpenKey for macOS from the private source when the private trigger.yml dispatches.
+on:
+  repository_dispatch:
+    types: [build-release]
+  workflow_dispatch:
+    inputs:
+      version: { description: "Version to build (e.g., 2.0.42)", required: true, type: string }
+      sha: { description: "Source commit SHA to build", required: true, type: string }
+run-name: Build v${{ github.event.client_payload.version || inputs.version }}
+permissions: { contents: write, actions: write }
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
+      latest: ${{ steps.check.outputs.latest }}
+    steps:
+      - id: check
+        env:
+          VERSION: ${{ github.event.client_payload.version || inputs.version }}
+          SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must match major.minor.patch"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a 40-hex lowercase commit id"; exit 1; }
+          if BODY=$(gh release view "v$VERSION" --json body -q .body 2>view.err); then
+            MARK=$(printf '%s\n' "$BODY" | grep -oE 'source: [0-9a-f]{40}' | tail -n1 | cut -d' ' -f2 || true)
+            [ "$MARK" = "$SHA" ] || { echo "::error::v$VERSION already released from a different source"; exit 1; }
+          elif ! grep -q 'release not found' view.err; then cat view.err >&2; exit 1; fi
+          LATEST=true; CUR=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+          [ -z "$CUR" ] || [ "$(printf '%s\n%s\n' "${CUR#v}" "$VERSION" | sort -V | tail -n1)" = "$VERSION" ] || LATEST=false
+          printf 'version=%s\nsha=%s\nlatest=%s\n' "$VERSION" "$SHA" "$LATEST" >> "$GITHUB_OUTPUT"
+      # The expression yields only true/false, so no secret value reaches the shell.
+      - name: Check the secrets are set
+        run: |
+          [ "${{ secrets['SRC_READ_PAT'] != '' }}" = true ] || { echo "::error::set SRC_READ_PAT (read access to namds666/namds-open-key-src)"; exit 1; }
+          [ "${{ secrets['MAC_SIGN_P12'] != '' && secrets['MAC_SIGN_P12_PASSWORD'] != '' }}" = true ] \
+            || { echo "::error::set MAC_SIGN_P12 and MAC_SIGN_P12_PASSWORD; an ad-hoc build resets the Accessibility grant on every update"; exit 1; }
+
+  build:
+    needs: prepare
+    runs-on: macos-15
+    # A newer push replaces an older build still running; publishing below is never cancelled.
+    concurrency: { group: release-build-mac, cancel-in-progress: true }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MAC_SIGN_IDENTITY: OpenKey Dev
+      MAC_SIGN_LEAF: 579d7d643ab516f86f38b34605af6241ea0ab901
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v7
+        with: { repository: namds666/namds-open-key-src, ref: "${{ needs.prepare.outputs.sha }}", token: "${{ secrets.SRC_READ_PAT }}", persist-credentials: false }
+      # The fixed self-signed certificate keeps the designated requirement "identifier and certificate leaf",
+      # so macOS keeps OpenKey's Accessibility grant across updates. Untrusted is fine for codesign.
+      - name: Import the macOS signing certificate
+        env:
+          MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}
+          MAC_SIGN_P12_PASSWORD: ${{ secrets.MAC_SIGN_P12_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/sign.keychain-db"; KP=$(openssl rand -hex 16); P12="$RUNNER_TEMP/sign.p12"
+          printf '%s' "$MAC_SIGN_P12" | base64 --decode > "$P12"
+          security create-keychain -p "$KP" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          security import "$P12" -k "$KC" -P "$MAC_SIGN_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KP" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$P12"
+          security find-identity -p codesigning "$KC" | grep -q "$MAC_SIGN_IDENTITY" || { echo "::error::the signing identity is not in the keychain"; exit 1; }
+      - name: Build OpenKey.app (Release, universal)
+        working-directory: Sources/OpenKey/macOS
+        run: |
+          xcodebuild -project OpenKey.xcodeproj -target OpenKey -configuration Release \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/out" MARKETING_VERSION="$VERSION" \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+      - name: Sign and check the certificate
+        run: |
+          APP="$RUNNER_TEMP/out/OpenKey.app"
+          codesign --force --deep --sign "$MAC_SIGN_IDENTITY" "$APP"
+          codesign -d -r- "$APP" 2>&1 | grep -q "certificate leaf = H\"$MAC_SIGN_LEAF\"" \
+            || { echo "::error::OpenKey.app is not signed with the fixed certificate"; codesign -d -r- "$APP"; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$VERSION" ] \
+            || { echo "::error::the app version is not $VERSION"; exit 1; }
+      - name: Package the .dmg and .zip
+        run: |
+          mkdir -p out dmg; P="OpenKey-$VERSION"
+          ditto "$RUNNER_TEMP/out/OpenKey.app" dmg/OpenKey.app
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "OpenKey $VERSION" -srcfolder dmg -ov -format UDZO "out/$P.dmg"
+          ditto -c -k --keepParent "$RUNNER_TEMP/out/OpenKey.app" "out/$P.zip"
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with: { name: mac, path: out/*, if-no-files-found: error, retention-days: 1 }
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    concurrency: { group: release-publish, cancel-in-progress: false }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout private source (full history for changelog)
+        uses: actions/checkout@v7
+        with: { repository: namds666/namds-open-key-src, ref: "${{ needs.prepare.outputs.sha }}", token: "${{ secrets.SRC_READ_PAT }}", fetch-depth: 0, persist-credentials: false, path: src }
+      - uses: actions/download-artifact@v8
+        with: { path: artifacts, merge-multiple: true }
+      - name: Assert the release asset set
+        working-directory: artifacts
+        run: |
+          WANT=$(printf '%s\n' "OpenKey-$VERSION.dmg" "OpenKey-$VERSION.zip" | LC_ALL=C sort)
+          [ "$(ls -A | LC_ALL=C sort)" = "$WANT" ] || { echo "::error::release assets differ from the expected 2:" $(ls -A); exit 1; }
+      - name: Build release notes
+        working-directory: src
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          PREV_TAG=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | grep -vxF "v$VERSION" | head -n1 || true)
+          BASE="HEAD~15"; git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=$(git rev-list --max-parents=0 HEAD | tail -n1)
+          if [ -n "$PREV_TAG" ]; then
+            MARK=$(gh release view "$PREV_TAG" --json body -q .body | grep -oE 'source: [0-9a-f]{40}' | tail -n1 | cut -d' ' -f2 || true)
+            if [ -n "$MARK" ] && git cat-file -e "$MARK^{commit}" 2>/dev/null; then BASE="$MARK"; fi
+          fi
+          CHANGES=$(git log "${BASE}..HEAD" --no-merges --pretty=format:'%s' \
+            | sed -E 's/^(feat|fix|chore|docs|refactor|perf|build|ci|test|style|revert)(\([^)]+\))?!?:[[:space:]]*//' \
+            | sed -E 's/^/- /' | head -n 20 || true)
+          [ -z "$CHANGES" ] && CHANGES="- Maintenance and internal improvements"
+          {
+            echo "OpenKey — bộ gõ tiếng Việt cho macOS."
+            echo
+            echo "## What's new in v${VERSION}"
+            echo "$CHANGES"
+            echo
+            echo "## Install (macOS, Apple Silicon và Intel)"
+            echo "1. Tải file **.dmg** bên dưới, mở ra và kéo **OpenKey** vào **Applications**."
+            echo "2. **Lần mở đầu:** macOS chặn app (chữ ký tự cấp). macOS 15 trở lên: mở thử một lần, rồi vào **System Settings → Privacy & Security → Open Anyway**. macOS 14 trở xuống: chuột phải vào app → **Open → Open**."
+            echo "3. Cấp quyền **Accessibility** cho OpenKey khi được hỏi. Các bản cập nhật sau giữ nguyên quyền này."
+            echo
+            echo "<!-- source: $SHA -->"
+          } > "$GITHUB_WORKSPACE/RELEASE_NOTES.md"
+      - name: Publish GitHub Release
+        env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}", LATEST: "${{ needs.prepare.outputs.latest }}" }
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" artifacts/* --clobber
+            gh release edit "v$VERSION" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "v$VERSION" artifacts/* --title "v$VERSION" --notes-file RELEASE_NOTES.md \
+              --target "${{ github.event.repository.default_branch }}" --latest="$LATEST"
+          fi
+      - name: Delete transient build artifacts
+        if: always()
+        env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/${{ github.run_id }}/artifacts" --jq '.artifacts[].id' \
+            | xargs -r -I{} gh api -X DELETE "repos/$GH_REPO/actions/artifacts/{}" || true
