@@ -87,9 +87,10 @@ jobs:
           PL="$APP/Contents/Info.plist"
           pb() { /usr/libexec/PlistBuddy -c "Print :$1" "$PL" 2>/dev/null; }
           [ "$(pb CFBundleShortVersionString)" = "$VERSION" ] || { echo "::error::the app version is not $VERSION"; exit 1; }
-          [ "$(pb CFBundleIdentifier)" = "com.tuyenmai.inputmethod.OpenKey" ] || { echo "::error::CFBundleIdentifier is not com.tuyenmai.inputmethod.OpenKey"; exit 1; }
-          [ "$(pb InputMethodConnectionName)" = "com.tuyenmai.inputmethod.OpenKey_Connection" ] || { echo "::error::InputMethodConnectionName is wrong or missing"; exit 1; }
+          [ "$(pb CFBundleIdentifier)" = "com.namds.inputmethod.OpenKey" ] || { echo "::error::CFBundleIdentifier is not com.namds.inputmethod.OpenKey"; exit 1; }
+          [ "$(pb InputMethodConnectionName)" = "com.namds.inputmethod.OpenKey_Connection" ] || { echo "::error::InputMethodConnectionName is wrong or missing"; exit 1; }
           [ "$(pb InputMethodServerControllerClass)" = "OpenKeyIMKController" ] || { echo "::error::InputMethodServerControllerClass is wrong or missing"; exit 1; }
+          [ -f "$APP/Contents/Resources/Base.lproj/InfoPlist.strings" ] || { echo "::error::Base.lproj/InfoPlist.strings is missing from the app"; exit 1; }
       - name: Package the .dmg and .zip
         run: |
           mkdir -p out dmg; P="OpenKey-$VERSION"
